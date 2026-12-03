@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import gzip
 import json
 import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -68,6 +70,18 @@ class CombinedDigestTest(unittest.TestCase):
         self.assertEqual(rows, [first, distinct])
         self.assertEqual(duplicates[0]["of"], "b01")
         self.assertNotEqual(combined.canonical_url("https://example.com/?p=1"), combined.canonical_url("https://example.com/?p=2"))
+
+    def test_aihot_requests_gzip_and_accepts_both_response_encodings(self):
+        now = dt.datetime(2026, 12, 3, 12, tzinfo=combined.TZ)
+        body = json.dumps({"schemaVersion": 1, "items": []}).encode()
+        for wire_bytes in (gzip.compress(body), body):
+            with self.subTest(wire_bytes=wire_bytes[:2]), patch.object(
+                combined.digest, "open_with_retries", return_value=wire_bytes
+            ) as fetch:
+                rows, metadata = combined.collect_aihot(now)
+                self.assertEqual(rows, [])
+                self.assertEqual(metadata["items"], 0)
+                self.assertEqual(fetch.call_args.args[0].get_header("Accept-encoding"), "gzip")
 
     def test_semantic_plan_can_only_remove_items_for_retained_earlier_items(self):
         items = [news(), news("f01", "faiyi", "https://media.com/coverage")]
@@ -400,6 +414,35 @@ class CombinedDigestTest(unittest.TestCase):
                 self.assertNotEqual(send.call_args.kwargs["message_uuid"], "daily-uuid")
             self.assertEqual(daily.read_bytes(), original)
             self.assertTrue(json.loads((root / "samples" / f"{day}.json").read_text())["completed"])
+
+    def test_daily_delivery_keeps_two_sources_when_aihot_fails(self):
+        builder = runner.digest.DigestItem("更新", "https://example.com/b", "X / author",
+                                          dt.datetime.now(combined.TZ).date().isoformat(), SUMMARY, 1)
+        faiyi = news("f01", "faiyi", "https://example.com/f")
+        error = urllib.error.HTTPError(combined.AIHOT_API, 406, "Not Acceptable", None, None)
+
+        def compose(items, limit, **kwargs):
+            return [{**vars(item), "summary": SUMMARY} for item in items], []
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"FEISHU_HOME_CHANNEL": "oc_test"}), \
+             patch.object(runner.digest, "collect_builders_digest", return_value=([builder], {})), \
+             patch.object(combined, "collect_faiyi", return_value=([faiyi], {})), \
+             patch.object(combined, "collect_aihot", side_effect=error), \
+             patch.object(combined, "compose", side_effect=compose), \
+             patch.object(runner.digest, "send_feishu_card", return_value="om_test") as send:
+            root = Path(directory)
+            self.assertEqual(runner.run(root), 0)
+            self.assertEqual(runner.run(root), 0)
+            send.assert_called_once()
+            receipt = json.loads(next((root / "deliveries").glob("*.json")).read_text())
+
+        self.assertTrue(receipt["completed"])
+        self.assertEqual(receipt["sources"]["aihot"]["http_status"], 406)
+        self.assertEqual([row["section"] for row in receipt["selection"]["keep"]], ["builders", "faiyi"])
+        card = send.call_args.args[1]
+        self.assertIn("AIHOT 暂缺", card["header"]["subtitle"]["content"])
+        self.assertIn("AIHOT 本次抓取失败", receipt["markdown"])
+        self.assertNotIn("过去24小时", json.dumps(card, ensure_ascii=False))
 
     def test_inspected_preview_can_be_sent_without_regeneration(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"FEISHU_HOME_CHANNEL": "oc_test", "FEISHU_HOME_CHANNEL_THREAD_ID": ""}):

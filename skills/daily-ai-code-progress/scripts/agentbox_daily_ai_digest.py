@@ -8,11 +8,13 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import fcntl
+import http.client
 import json
 import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 import uuid
 from dataclasses import asdict
@@ -153,7 +155,14 @@ def prepare(root: Path, preview: bool) -> dict:
     )
     builder_news = combined.builders_items(items, now.date())
     faiyi, faiyi_meta = combined.collect_faiyi(now.date())
-    aihot, aihot_meta = combined.collect_aihot(now)
+    try:
+        aihot, aihot_meta = combined.collect_aihot(now)
+    except (OSError, http.client.HTTPException, ValueError, RuntimeError) as exc:
+        aihot = []
+        aihot_meta = {"status": "unavailable", "items": 0, "error_type": type(exc).__name__}
+        if isinstance(exc, urllib.error.HTTPError):
+            aihot_meta["http_status"] = exc.code
+        print(f"WARNING: AIHOT unavailable ({aihot_meta}); continuing with Builders and 理想栈", file=sys.stderr)
     source_items = builder_news + faiyi + aihot
     candidates, exact_duplicates = combined.exact_dedupe(source_items)
     metadata = {"builders": meta, "faiyi": faiyi_meta, "aihot": aihot_meta,

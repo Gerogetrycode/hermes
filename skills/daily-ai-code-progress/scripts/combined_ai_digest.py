@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import datetime as dt
+import gzip
 import html
 import json
 import os
 import re
 import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import asdict, dataclass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -132,11 +134,17 @@ def collect_faiyi(today: dt.date) -> tuple[list[NewsItem], dict]:
 def parse_aihot(payload: object, now: dt.datetime) -> tuple[list[NewsItem], dict]:
     if not isinstance(payload, dict) or payload.get("schemaVersion") != 1 or not isinstance(payload.get("items"), list):
         raise RuntimeError("AIHOT returned an unsupported response schema")
+    page = payload.get("page") or {}
+    if not isinstance(page, dict):
+        raise RuntimeError("AIHOT returned invalid pagination data")
     items = []
     for row in payload["items"]:
         if not isinstance(row, dict) or not row.get("selected"):
             continue
         links = row.get("links") or {}
+        source = row.get("source") or {}
+        if not isinstance(links, dict) or not isinstance(source, dict):
+            raise RuntimeError("AIHOT returned invalid item metadata")
         url, original = str(links.get("aihot") or ""), str(links.get("original") or "")
         if not safe_url(url) or not safe_url(original) or not row.get("summary"):
             continue
@@ -149,14 +157,24 @@ def parse_aihot(payload: object, now: dt.datetime) -> tuple[list[NewsItem], dict
             continue
         label = "" if row.get("publishedAt") else "收录 "
         items.append(NewsItem(f"a{len(items)+1:02}", "aihot", str(row.get("title") or ""), url, original,
-                              str((row.get("source") or {}).get("name") or "AIHOT"),
+                              str(source.get("name") or "AIHOT"),
                               label + published.astimezone(TZ).strftime("%m-%d %H:%M"), str(row["summary"])))
-    return items[:30], {"window": "24h", "items": len(items), "has_more": bool((payload.get("page") or {}).get("hasMore"))}
+    return items[:30], {"window": "24h", "items": len(items), "has_more": bool(page.get("hasMore"))}
 
 
 def collect_aihot(now: dt.datetime) -> tuple[list[NewsItem], dict]:
-    request = urllib.request.Request(os.environ.get("AIHOT_ITEMS_API", AIHOT_API), headers={"User-Agent": "aihot-api/2.0.0"})
-    return parse_aihot(json.loads(digest.open_with_retries(request, 30)), now)
+    request = urllib.request.Request(
+        os.environ.get("AIHOT_ITEMS_API", AIHOT_API),
+        headers={"User-Agent": "aihot-api/2.0.0", "Accept-Encoding": "gzip"},
+    )
+    body = digest.open_with_retries(request, 30)
+    # urllib returns wire bytes. Also accept plain JSON from compatible endpoints.
+    if body.startswith(b"\x1f\x8b"):
+        try:
+            body = gzip.decompress(body)
+        except (OSError, EOFError, zlib.error) as exc:
+            raise ValueError("AIHOT returned invalid gzip data") from exc
+    return parse_aihot(json.loads(body), now)
 
 
 def builders_items(items: list[digest.DigestItem], today: dt.date) -> list[NewsItem]:
@@ -528,11 +546,17 @@ def display_text(value: str) -> str:
 
 def render(selected: list[dict], date: str, duplicate_count: int, metadata: dict) -> tuple[str, dict]:
     total = len(selected)
+    aihot_unavailable = metadata.get("aihot", {}).get("status") == "unavailable"
+    subtitle = "Builders → 理想栈 → AIHOT"
+    if aihot_unavailable:
+        subtitle = "Builders → 理想栈 · AIHOT 暂缺"
     elements = []
     markdown = [f"# AI 每日进展 - {date}", ""]
     for section, label in SECTIONS:
         rows = [row for row in selected if row["section"] == section]
-        heading = {"tag": "markdown", "content": f"**<font color='blue'>{label} · {len(rows)} 条</font>**"}
+        unavailable = section == "aihot" and aihot_unavailable
+        section_status = "暂缺" if unavailable else f"{len(rows)} 条"
+        heading = {"tag": "markdown", "content": f"**<font color='blue'>{label} · {section_status}</font>**"}
         contents = [heading]
         freshness = ""
         if section == "builders" and metadata.get(section, {}).get("feedGeneratedAt"):
@@ -540,13 +564,14 @@ def render(selected: list[dict], date: str, duplicate_count: int, metadata: dict
             freshness = "源更新 " + stamp.astimezone(TZ).strftime("%m-%d %H:%M")
         elif section == "faiyi" and metadata.get(section, {}).get("published"):
             freshness = metadata[section]["published"] + " 期"
-        elif section == "aihot" and metadata.get("collected_at"):
+        elif section == "aihot" and not unavailable and metadata.get("collected_at"):
             freshness = "过去24小时 · 截至 " + dt.datetime.fromisoformat(metadata["collected_at"]).strftime("%m-%d %H:%M") + " 北京时间"
         if freshness:
             contents.append({"tag": "markdown", "content": f"<font color='grey'>{freshness}</font>", "text_size": "notation"})
         markdown.extend([f"## {label}", ""])
         if not rows:
-            empty = "本节没有新增入选内容（已按全卡质量排序与去重结果筛选）。"
+            empty = ("AIHOT 本次抓取失败。本期先发布 Builders 和理想栈。"
+                     if unavailable else "本节没有新增入选内容（已按全卡质量排序与去重结果筛选）。")
             contents.append({"tag": "markdown", "content": empty})
             markdown.extend([empty, ""])
         for index, row in enumerate(rows, 1):
@@ -573,9 +598,9 @@ def render(selected: list[dict], date: str, duplicate_count: int, metadata: dict
                          "weight": 1, "background_style": "grey-50", "padding": "12px", "vertical_spacing": "8px",
                          "elements": contents}]})
     card = {"schema": "2.0", "config": {"update_multi": True, "width_mode": "default",
-             "summary": {"content": f"AI 每日进展：{total} 条，Builders / 理想栈 / AIHOT"}},
+             "summary": {"content": f"AI 每日进展：{total} 条，{subtitle}"}},
             "header": {"title": {"tag": "plain_text", "content": f"AI 每日进展 · {date}"},
-                       "subtitle": {"tag": "plain_text", "content": "Builders → 理想栈 → AIHOT"}, "template": "blue"},
+                       "subtitle": {"tag": "plain_text", "content": subtitle}, "template": "blue"},
             "body": {"direction": "vertical", "padding": "12px", "vertical_spacing": "12px", "elements": elements}}
     if len(json.dumps(card, ensure_ascii=False).encode()) > 28000:
         raise RuntimeError("combined card exceeds the delivery size budget")
